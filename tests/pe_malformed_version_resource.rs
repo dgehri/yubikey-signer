@@ -422,7 +422,6 @@ fn assert_signed_structure(unsigned: &[u8], signed: &[u8]) {
         "checksum of the signed file"
     );
 
-    let pkcs7 = Pkcs7::from_der(embedded_pkcs7(signed)).expect("certificate table holds a PKCS#7");
     let signer = hashing_signer();
     let digest = signer
         .compute_pe_hash(signed)
@@ -434,7 +433,7 @@ fn assert_signed_structure(unsigned: &[u8], signed: &[u8]) {
             .expect("digest of the unsigned file"),
         "the signature does not change the Authenticode digest"
     );
-    verify_signature(&pkcs7, &signer, &digest).expect("the signature verifies");
+    verify_signature(embedded_pkcs7(signed), &signer, &digest).expect("the signature verifies");
 }
 
 /// The DER of the PKCS#7 in the certificate table of a signed file.
@@ -461,32 +460,75 @@ fn hashing_signer() -> OpenSslAuthenticodeSigner {
     OpenSslAuthenticodeSigner::new(&software_signer().1, HashAlgorithm::Sha256).expect("signer")
 }
 
-/// Verify the signature of `pkcs7` over the `SpcIndirectDataContent` for
-/// `digest`, the Authenticode digest of the file, with the certificate the
-/// PKCS#7 carries. The chain of that certificate is not checked: it is the
-/// self-signed test certificate.
+/// Split the first DER element of `bytes` into its tag, its content and
+/// what follows it.
+fn der_element(bytes: &[u8]) -> Result<(u8, &[u8], &[u8]), String> {
+    let (&tag, rest) = bytes.split_first().ok_or("truncated DER element")?;
+    let (&first, rest) = rest.split_first().ok_or("truncated DER length")?;
+    let (length, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let count = usize::from(first & 0x7F);
+        let digits = rest.get(..count).ok_or("truncated DER length")?;
+        let length = digits
+            .iter()
+            .fold(0usize, |length, digit| (length << 8) | usize::from(*digit));
+        (length, &rest[count..])
+    };
+    let content = rest.get(..length).ok_or("truncated DER content")?;
+    Ok((tag, content, &rest[length..]))
+}
+
+/// The `SpcIndirectDataContent` a PKCS#7 `SignedData` encapsulates, with its
+/// tag and length.
+fn encapsulated_spc(pkcs7: &[u8]) -> Result<&[u8], String> {
+    // ContentInfo ::= SEQUENCE { contentType, [0] EXPLICIT SignedData }
+    let (_, content_info, _) = der_element(pkcs7)?;
+    let (_, _, rest) = der_element(content_info)?;
+    let (_, explicit, _) = der_element(rest)?;
+    // SignedData ::= SEQUENCE { version, digestAlgorithms, contentInfo, ... }
+    let (_, signed_data, _) = der_element(explicit)?;
+    let (_, _, rest) = der_element(signed_data)?;
+    let (_, _, rest) = der_element(rest)?;
+    // contentInfo ::= SEQUENCE { contentType, [0] EXPLICIT SpcIndirectDataContent }
+    let (_, inner_content_info, _) = der_element(rest)?;
+    let (_, _, rest) = der_element(inner_content_info)?;
+    let (tag, spc, _) = der_element(rest)?;
+    if tag != 0xA0 {
+        return Err(format!("no encapsulated content, found tag {tag:#x}"));
+    }
+    Ok(spc)
+}
+
+/// Verify the PKCS#7 `der` as the Authenticode signature of a file with the
+/// Authenticode digest `digest`: it encapsulates the `SpcIndirectDataContent`
+/// of that digest, and its signature over that content verifies with the
+/// certificate it carries. The chain of that certificate is not checked: it
+/// is the self-signed test certificate.
 fn verify_signature(
-    pkcs7: &Pkcs7,
+    der: &[u8],
     signer: &OpenSslAuthenticodeSigner,
     digest: &[u8],
 ) -> Result<(), String> {
-    // What is signed is the content of the SEQUENCE, without its tag and length.
-    let spc = signer
+    let expected = signer
         .create_spc_content(digest)
         .map_err(|e| format!("SpcIndirectDataContent: {e}"))?;
-    let header = match spc.get(1) {
-        Some(length) if *length < 0x80 => 2,
-        Some(length) => 2 + usize::from(length & 0x7F),
-        None => return Err("empty SpcIndirectDataContent".into()),
-    };
+    let embedded = encapsulated_spc(der)?;
+    if embedded != expected {
+        return Err("the PKCS#7 does not encapsulate the digest of the file".into());
+    }
 
+    // OpenSSL does not find content of a type other than data by itself. What
+    // is signed is the content of the SEQUENCE, without its tag and length.
+    let (_, signed_content, _) = der_element(embedded)?;
+    let pkcs7 = Pkcs7::from_der(der).map_err(|e| e.to_string())?;
     let store = X509StoreBuilder::new().map_err(|e| e.to_string())?.build();
     let certificates = Stack::<X509>::new().map_err(|e| e.to_string())?;
     pkcs7
         .verify(
             &certificates,
             &store,
-            Some(&spc[header..]),
+            Some(signed_content),
             None,
             Pkcs7Flags::NOVERIFY,
         )
@@ -617,27 +659,35 @@ fn signature_verification_rejects_what_was_not_signed() {
     let malformed = dll_with_version_resource(ValueLength::Bytes);
     let signed = sign_with_software_key(&malformed).expect("the file signs");
     let der = embedded_pkcs7(&signed);
-    let pkcs7 = Pkcs7::from_der(der).expect("certificate table holds a PKCS#7");
     let signer = hashing_signer();
     let digest = signer.compute_pe_hash(&signed).expect("digest");
-    verify_signature(&pkcs7, &signer, &digest).expect("the signature verifies");
+    verify_signature(der, &signer, &digest).expect("the signature verifies");
 
     // Another file: one byte of the code changed.
     let mut changed = signed.clone();
     changed[SIZE_OF_HEADERS] ^= 0xFF;
     let changed_digest = signer.compute_pe_hash(&changed).expect("digest");
     assert_ne!(changed_digest, digest);
-    verify_signature(&pkcs7, &signer, &changed_digest)
+    verify_signature(der, &signer, &changed_digest)
         .expect_err("the signature is not one of the changed file");
+
+    // The digest of that other file put into the signature, with the signed
+    // attributes and the signature value as they were.
+    let position = der
+        .windows(digest.len())
+        .position(|window| window == digest)
+        .expect("the PKCS#7 holds the digest");
+    let mut redirected = der.to_vec();
+    redirected[position..position + digest.len()].copy_from_slice(&changed_digest);
+    verify_signature(&redirected, &signer, &changed_digest)
+        .expect_err("a replaced digest is not covered by the signature");
 
     // Another signature: the ECDSA signature value ends the PKCS#7.
     let mut forged = der.to_vec();
     let last = forged.len() - 1;
     forged[last] ^= 0xFF;
-    let forged = Pkcs7::from_der(&forged).expect("still a PKCS#7");
     verify_signature(&forged, &signer, &digest).expect_err("a changed signature does not verify");
 }
-
 /// Sign a file of your own with the software key:
 ///
 /// ```text
