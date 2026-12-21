@@ -105,25 +105,9 @@ impl PeSignatureEmbedderService {
     /// If parsing fails, this returns `bytes.len()` (treat as “no overlay”).
     #[must_use]
     fn overlay_start(bytes: &[u8]) -> usize {
-        let Ok(pe) = goblin::pe::PE::parse(bytes) else {
-            return bytes.len();
-        };
-
-        let mut end = 0usize;
-        if let Some(optional_header) = pe.header.optional_header {
-            end = end.max(optional_header.windows_fields.size_of_headers as usize);
-        }
-        for section in &pe.sections {
-            let start = section.pointer_to_raw_data as usize;
-            let size = section.size_of_raw_data as usize;
-            end = end.max(start.saturating_add(size));
-        }
-        if end == 0 {
-            // For very small/minimal test PEs goblin may not populate section/optional header
-            // fields reliably. Treat these as having no overlay.
-            return bytes.len();
-        }
-        end.min(bytes.len())
+        // Minimal test PEs may name no header size and no section data. Treat these, like a
+        // file whose headers do not parse, as having no overlay.
+        pe::layout::end_of_image(bytes).unwrap_or(bytes.len())
     }
 
     fn assert_no_existing_certificate(bytes: &[u8]) -> SigningResult<()> {

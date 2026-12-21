@@ -1034,36 +1034,17 @@ impl OpenSslAuthenticodeSigner {
     ///
     /// # Parameters
     /// - `pe_data`: The full PE file bytes.
-    /// - `_pe_info`: Parsed PE info (sections available via goblin).
+    /// - `_pe_info`: Parsed PE info (currently unused).
     ///
     /// # Returns
     /// The file offset where the PE image ends (and overlay begins, if present).
     #[allow(dead_code)]
     fn compute_end_of_image(pe_data: &[u8], _pe_info: &PeInfo) -> usize {
-        // Parse sections to find end of raw data. We reparse here since pe_info.pe lifetime
-        // is 'static transmuted and we want fresh parsing for safety.
-        let Ok(pe) = goblin::pe::PE::parse(pe_data) else {
-            log::warn!("Failed to parse PE for overlay detection, using file length");
-            return pe_data.len();
-        };
-
-        let mut end = 0usize;
-        if let Some(optional_header) = pe.header.optional_header {
-            end = end.max(optional_header.windows_fields.size_of_headers as usize);
-        }
-        for section in &pe.sections {
-            let start = section.pointer_to_raw_data as usize;
-            let size = section.size_of_raw_data as usize;
-            end = end.max(start.saturating_add(size));
-        }
-
-        // Fallback for minimal/test PEs
-        if end == 0 {
-            log::warn!("PE has no sections or headers, using file length for hash boundary");
-            return pe_data.len();
-        }
-
-        end.min(pe_data.len())
+        // Fallback for minimal/test PEs and for headers that do not parse
+        pe::layout::end_of_image(pe_data).unwrap_or_else(|| {
+            log::warn!("No end of image in the PE headers, using file length for hash boundary");
+            pe_data.len()
+        })
     }
     fn export_signature_components_for_debugging(
         &self,

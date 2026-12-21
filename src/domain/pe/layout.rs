@@ -2,6 +2,9 @@
 //! Contains parsing and checksum logic for PE files.
 
 use crate::infra::error::{SigningError, SigningResult};
+use goblin::pe::header::{Header, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
+use goblin::pe::options::{ParseMode, ParseOptions};
+use goblin::pe::section_table::SectionTable;
 use goblin::pe::PE;
 
 /// Information extracted from a PE file
@@ -47,7 +50,7 @@ pub fn parse_pe(data: &[u8]) -> SigningResult<PeInfo> {
     }
 
     // Parse the PE file using goblin
-    let pe = PE::parse(data).map_err(|e| {
+    let pe = parse_signing_structure(data).map_err(|e| {
         // Provide more specific error messages based on goblin error
         let error_msg = format!("{e}");
         if error_msg.contains("dos header") {
@@ -78,6 +81,72 @@ pub fn parse_pe(data: &[u8]) -> SigningResult<PeInfo> {
         checksum_offset,
         cert_dir_offset: cert_dir_offset.ok(),
     })
+}
+
+/// Parse the headers and the section table of a PE file, and nothing else.
+///
+/// Authenticode signing needs the headers, the section table, the certificate
+/// table and the checksum. The certificate table and the checksum are read
+/// from fixed header offsets, so this is all of the file that has to be well
+/// formed for a signature.
+fn parse_headers_and_sections(
+    data: &[u8],
+) -> goblin::error::Result<(Header<'_>, Vec<SectionTable>)> {
+    let header = Header::parse(data)?;
+    let mut offset = header.dos_header.pe_pointer as usize
+        + SIZEOF_PE_MAGIC
+        + SIZEOF_COFF_HEADER
+        + header.coff_header.size_of_optional_header as usize;
+    let sections = header.coff_header.sections(data, &mut offset)?;
+    Ok((header, sections))
+}
+
+/// Parse a PE file as far as signing needs it.
+///
+/// The headers and the section table are parsed strictly. The data the
+/// directories point to is not needed for a signature, and a file Windows
+/// loads may carry data there that a strict parser rejects: some resource
+/// compilers write the `wValueLength` of a version string in bytes where the
+/// format says characters. Resources, imports, TLS data and the attribute
+/// certificates are therefore skipped, and a malformed remaining directory
+/// leaves its field of the returned `PE` empty instead of failing the parse.
+fn parse_signing_structure(data: &[u8]) -> goblin::error::Result<PE<'_>> {
+    parse_headers_and_sections(data)?;
+
+    let mut options = ParseOptions::default()
+        .with_parse_mode(ParseMode::Permissive)
+        .with_parse_resources(false)
+        .with_parse_imports(false)
+        .with_parse_tls_data(false);
+    options.parse_attribute_certificates = false;
+    PE::parse_with_opts(data, &options)
+}
+
+/// Offset at which the PE image ends and an overlay, if any, begins.
+///
+/// This is the larger of `SizeOfHeaders` and the end of the raw data of the
+/// last section, limited to the length of the file.
+///
+/// # Parameters
+/// - `data`: The full PE file bytes.
+///
+/// # Returns
+/// `None` if the headers or the section table cannot be parsed, or if they
+/// name no header size and no section data.
+#[must_use]
+pub fn end_of_image(data: &[u8]) -> Option<usize> {
+    let (header, sections) = parse_headers_and_sections(data).ok()?;
+
+    let mut end = 0usize;
+    if let Some(optional_header) = header.optional_header {
+        end = end.max(optional_header.windows_fields.size_of_headers as usize);
+    }
+    for section in &sections {
+        let start = section.pointer_to_raw_data as usize;
+        let size = section.size_of_raw_data as usize;
+        end = end.max(start.saturating_add(size));
+    }
+    (end != 0).then(|| end.min(data.len()))
 }
 
 /// Calculate the offset of the checksum field in the PE optional header
