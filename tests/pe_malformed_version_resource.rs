@@ -121,9 +121,9 @@ fn version_info(value_length: ValueLength) -> Vec<u8> {
         0xFEEF_04BDu32, // dwSignature
         0x0001_0000,    // dwStrucVersion
         0x001A_0003,    // dwFileVersionMS: 26.3
-        0x0000_0002,    // dwFileVersionLS: 2.0
+        0x0002_0000,    // dwFileVersionLS: 2.0
         0x001A_0003,    // dwProductVersionMS
-        0x0000_0002,    // dwProductVersionLS
+        0x0002_0000,    // dwProductVersionLS
         0x0000_003F,    // dwFileFlagsMask
         0,              // dwFileFlags
         0x0004_0004,    // dwFileOS: VOS_NT_WINDOWS32
