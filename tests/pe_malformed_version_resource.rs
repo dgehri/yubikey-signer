@@ -555,6 +555,37 @@ fn parses_pe_with_malformed_version_resource() {
     assert_eq!(info.pe.sections.len(), 2);
 }
 
+/// Tolerating the resources does not extend to what a signature needs: the
+/// headers and the section table still have to be right.
+#[test]
+fn rejects_malformed_headers_and_section_table() {
+    type Damage = fn(&mut [u8]);
+    let cases: [(&str, Damage); 4] = [
+        ("PE header beyond the end of the file", |image| {
+            put_u32(image, 0x3C, 0x7FFF_FFF0);
+        }),
+        ("no PE signature", |image| {
+            image[PE_OFFSET..PE_OFFSET + 4].copy_from_slice(b"PX\0\0");
+        }),
+        ("unknown optional header magic", |image| {
+            put_u16(image, PE_OFFSET + 24, 0x0BAD);
+        }),
+        ("section table beyond the end of the file", |image| {
+            put_u16(image, PE_OFFSET + 4 + 2, 0xFFFF); // NumberOfSections
+        }),
+    ];
+
+    for (name, damage) in cases {
+        let mut image = dll_with_version_resource(ValueLength::Bytes);
+        damage(&mut image);
+        assert!(parse_pe(&image).is_err(), "parse_pe accepted: {name}");
+        assert!(
+            sign_with_software_key(&image).is_err(),
+            "signing accepted: {name}"
+        );
+    }
+}
+
 #[test]
 fn signs_pe_with_malformed_version_resource() {
     let malformed = dll_with_version_resource(ValueLength::Bytes);
