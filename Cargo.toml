@@ -1,6 +1,6 @@
 [package]
 name = "yubikey-signer"
-version = "0.7.7"
+version = "0.7.8"
 edition = "2021"
 description = "YubiKey code signing utility"
 authors = ["Daniel Gehriger <gehriger@linkcad.com>"]
@@ -47,7 +47,7 @@ openssl = "0.10"
 openssl-sys = "0.9"
 
 # PE file manipulation
-goblin = "0.10.4"
+goblin = "0.10.7"
 
 # MSI (OLE Compound File) manipulation
 cfb = "0.12"
@@ -64,9 +64,6 @@ rusb = { version = "0.9", optional = true }
 
 # Base64 encoding for remote protocol
 base64 = "0.22"
-
-# Date/time handling
-chrono = { version = "0.4", features = ["serde"] }
 
 # Command line interface
 clap = { version = "4.5.45", features = ["derive", "env"] }

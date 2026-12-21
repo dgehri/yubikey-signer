@@ -33,6 +33,16 @@ ignore = [
     # Replacement (std::io::IsTerminal) requires Rust 1.70+. Risk is minimal in practice.
     "RUSTSEC-2021-0145",
     "RUSTSEC-2024-0375",
+
+    # RUSTSEC-2026-0387: crypto-bigint 0.5 comes with the elliptic-curve crates of `yubikey` 0.8,
+    # the latest stable release; the fix is in crypto-bigint 0.7.6, which they cannot use. The
+    # advisory is about timing in operations on secret values. The private key stays on the
+    # YubiKey; on the host these crates see public keys and signatures only.
+    "RUSTSEC-2026-0387",
+
+    # RUSTSEC-2024-0449: unsafe-libyaml is unmaintained. It comes with serde_yaml_ng 0.10.0, the
+    # latest release, which reads and writes the user's own configuration file and nothing else.
+    "RUSTSEC-2024-0449",
 ]
 
 [licenses]
