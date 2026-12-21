@@ -65,9 +65,6 @@ rusb = { version = "0.9", optional = true }
 # Base64 encoding for remote protocol
 base64 = "0.22"
 
-# Date/time handling
-chrono = { version = "0.4", features = ["serde"] }
-
 # Command line interface
 clap = { version = "4.5.45", features = ["derive", "env"] }
 rpassword = "7.0"
