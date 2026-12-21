@@ -461,9 +461,10 @@ fn assert_windows_accepts_signature(path: &Path) {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
+            // An apostrophe in the path would end the quoted string.
             &format!(
                 "(Get-AuthenticodeSignature -LiteralPath '{}').Status",
-                path.display()
+                path.display().to_string().replace('\'', "''")
             ),
         ])
         // A PSModulePath inherited from PowerShell 7 keeps Windows PowerShell
