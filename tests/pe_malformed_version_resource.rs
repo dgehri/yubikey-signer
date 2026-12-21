@@ -19,10 +19,12 @@ use openssl::ec::{EcGroup, EcKey};
 use openssl::ecdsa::EcdsaSig;
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
-use openssl::pkcs7::Pkcs7;
+use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
 use openssl::pkey::{PKey, Private};
+use openssl::stack::Stack;
 use openssl::x509::extension::{ExtendedKeyUsage, KeyUsage};
-use openssl::x509::{X509Builder, X509NameBuilder};
+use openssl::x509::store::X509StoreBuilder;
+use openssl::x509::{X509Builder, X509NameBuilder, X509};
 use yubikey_signer::domain::pe::{calculate_pe_checksum, parse_pe, security_directory_offset};
 use yubikey_signer::services::authenticode::OpenSslAuthenticodeSigner;
 use yubikey_signer::{HashAlgorithm, SigningError};
@@ -388,8 +390,8 @@ fn read_u32(bytes: &[u8], offset: usize) -> usize {
 
 /// Check everything about a signed file that can be checked without Windows:
 /// the image is unchanged, the certificate table is the last thing in the
-/// file and holds a PKCS#7 with the Authenticode digest of the file, and the
-/// checksum is right.
+/// file, the checksum is right, and the PKCS#7 in the table carries a
+/// signature that verifies over the Authenticode digest of the file.
 fn assert_signed_structure(unsigned: &[u8], signed: &[u8]) {
     let padded_len = unsigned.len().next_multiple_of(8);
     let security_directory = security_directory_offset(signed).expect("security directory");
@@ -420,20 +422,8 @@ fn assert_signed_structure(unsigned: &[u8], signed: &[u8]) {
         "checksum of the signed file"
     );
 
-    // WIN_CERTIFICATE: dwLength, wRevision 2.0, wCertificateType PKCS_SIGNED_DATA
-    let certificate = &signed[table_offset..];
-    assert_eq!(read_u32(certificate, 0), table_size);
-    assert_eq!(&certificate[4..8], &[0x00, 0x02, 0x02, 0x00]);
-    let pkcs7 = &certificate[8..];
-    assert_eq!(pkcs7[0], 0x30, "PKCS#7 is a DER sequence");
-    let der_length = match pkcs7[1] {
-        0x82 => 4 + usize::from(u16::from_be_bytes([pkcs7[2], pkcs7[3]])),
-        other => panic!("unexpected DER length form {other:#x}"),
-    };
-    Pkcs7::from_der(&pkcs7[..der_length]).expect("certificate table holds a PKCS#7");
-
-    let signer = OpenSslAuthenticodeSigner::new(&software_signer().1, HashAlgorithm::Sha256)
-        .expect("signer");
+    let pkcs7 = Pkcs7::from_der(embedded_pkcs7(signed)).expect("certificate table holds a PKCS#7");
+    let signer = hashing_signer();
     let digest = signer
         .compute_pe_hash(signed)
         .expect("digest of the signed file");
@@ -444,46 +434,99 @@ fn assert_signed_structure(unsigned: &[u8], signed: &[u8]) {
             .expect("digest of the unsigned file"),
         "the signature does not change the Authenticode digest"
     );
-    assert!(
-        pkcs7.windows(digest.len()).any(|window| window == digest),
-        "the PKCS#7 carries the Authenticode digest of the file"
-    );
+    verify_signature(&pkcs7, &signer, &digest).expect("the signature verifies");
 }
 
+/// The DER of the PKCS#7 in the certificate table of a signed file.
+fn embedded_pkcs7(signed: &[u8]) -> &[u8] {
+    let security_directory = security_directory_offset(signed).expect("security directory");
+    let table_offset = read_u32(signed, security_directory);
+    let table_size = read_u32(signed, security_directory + 4);
+
+    // WIN_CERTIFICATE: dwLength, wRevision 2.0, wCertificateType PKCS_SIGNED_DATA
+    let certificate = &signed[table_offset..table_offset + table_size];
+    assert_eq!(read_u32(certificate, 0), table_size);
+    assert_eq!(&certificate[4..8], &[0x00, 0x02, 0x02, 0x00]);
+    let pkcs7 = &certificate[8..];
+    assert_eq!(pkcs7[0], 0x30, "PKCS#7 is a DER sequence");
+    let der_length = match pkcs7[1] {
+        0x82 => 4 + usize::from(u16::from_be_bytes([pkcs7[2], pkcs7[3]])),
+        other => panic!("unexpected DER length form {other:#x}"),
+    };
+    &pkcs7[..der_length]
+}
+
+/// A signer to compute digests with. Its certificate plays no part in that.
+fn hashing_signer() -> OpenSslAuthenticodeSigner {
+    OpenSslAuthenticodeSigner::new(&software_signer().1, HashAlgorithm::Sha256).expect("signer")
+}
+
+/// Verify the signature of `pkcs7` over the `SpcIndirectDataContent` for
+/// `digest`, the Authenticode digest of the file, with the certificate the
+/// PKCS#7 carries. The chain of that certificate is not checked: it is the
+/// self-signed test certificate.
+fn verify_signature(
+    pkcs7: &Pkcs7,
+    signer: &OpenSslAuthenticodeSigner,
+    digest: &[u8],
+) -> Result<(), String> {
+    // What is signed is the content of the SEQUENCE, without its tag and length.
+    let spc = signer
+        .create_spc_content(digest)
+        .map_err(|e| format!("SpcIndirectDataContent: {e}"))?;
+    let header = match spc.get(1) {
+        Some(length) if *length < 0x80 => 2,
+        Some(length) => 2 + usize::from(length & 0x7F),
+        None => return Err("empty SpcIndirectDataContent".into()),
+    };
+
+    let store = X509StoreBuilder::new().map_err(|e| e.to_string())?.build();
+    let certificates = Stack::<X509>::new().map_err(|e| e.to_string())?;
+    pkcs7
+        .verify(
+            &certificates,
+            &store,
+            Some(&spc[header..]),
+            None,
+            Pkcs7Flags::NOVERIFY,
+        )
+        .map_err(|e| e.to_string())
+}
 /// Ask Windows whether the signature of `path` verifies. The test
-/// certificate is not trusted, so the best possible answer is `UnknownError`
-/// ("terminated in a root certificate which is not trusted"); a signature
-/// that does not match the file is `HashMismatch`.
+/// certificate is not trusted, so the right answer is an Authenticode
+/// signature that fails with `CERT_E_UNTRUSTEDROOT`, which Windows reports
+/// once the digest and the signature have verified. `Get-AuthenticodeSignature`
+/// has no status of its own for it: it answers `UnknownError` and gives the
+/// system's message for the error, as it does for others it has no name for.
 #[cfg(target_os = "windows")]
 fn assert_windows_accepts_signature(path: &Path) {
+    const CERT_E_UNTRUSTEDROOT: i32 = 0x800B_0109_u32 as i32;
+    let command = format!(
+        "$signature = Get-AuthenticodeSignature -LiteralPath '{}'; \
+         $untrustedRoot = (New-Object ComponentModel.Win32Exception ([int]{CERT_E_UNTRUSTEDROOT})).Message; \
+         '{{0}}|{{1}}|{{2}}' -f $signature.Status, $signature.SignatureType, \
+         ($signature.StatusMessage -eq $untrustedRoot)",
+        // An apostrophe in the path would end the quoted string.
+        path.display().to_string().replace('\'', "''")
+    );
     let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            // An apostrophe in the path would end the quoted string.
-            &format!(
-                "(Get-AuthenticodeSignature -LiteralPath '{}').Status",
-                path.display().to_string().replace('\'', "''")
-            ),
-        ])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
         // A PSModulePath inherited from PowerShell 7 keeps Windows PowerShell
         // from loading its own security module.
         .env_remove("PSModulePath")
         .output()
         .expect("run PowerShell");
-    let status = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let answer = String::from_utf8_lossy(&output.stdout).trim().to_string();
     assert!(
-        output.status.success() && !status.is_empty(),
+        output.status.success() && !answer.is_empty(),
         "Get-AuthenticodeSignature failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        status == "Valid" || status == "UnknownError" || status == "NotTrusted",
-        "Windows rejects the signature: {status}"
+    assert_eq!(
+        answer, "UnknownError|Authenticode|True",
+        "Windows does not report a verified signature under an untrusted root"
     );
 }
-
 #[cfg(not(target_os = "windows"))]
 fn assert_windows_accepts_signature(_path: &Path) {}
 
@@ -534,6 +577,34 @@ fn signs_pe_with_malformed_version_resource_remotely() {
     let path = directory.path().join("malformed_version_resource.dll");
     std::fs::write(&path, &signed).expect("write the signed file");
     assert_windows_accepts_signature(&path);
+}
+
+/// The check the signing tests rely on has to fail for a signature that
+/// does not belong to the file.
+#[test]
+fn signature_verification_rejects_what_was_not_signed() {
+    let malformed = dll_with_version_resource(ValueLength::Bytes);
+    let signed = sign_with_software_key(&malformed).expect("the file signs");
+    let der = embedded_pkcs7(&signed);
+    let pkcs7 = Pkcs7::from_der(der).expect("certificate table holds a PKCS#7");
+    let signer = hashing_signer();
+    let digest = signer.compute_pe_hash(&signed).expect("digest");
+    verify_signature(&pkcs7, &signer, &digest).expect("the signature verifies");
+
+    // Another file: one byte of the code changed.
+    let mut changed = signed.clone();
+    changed[SIZE_OF_HEADERS] ^= 0xFF;
+    let changed_digest = signer.compute_pe_hash(&changed).expect("digest");
+    assert_ne!(changed_digest, digest);
+    verify_signature(&pkcs7, &signer, &changed_digest)
+        .expect_err("the signature is not one of the changed file");
+
+    // Another signature: the ECDSA signature value ends the PKCS#7.
+    let mut forged = der.to_vec();
+    let last = forged.len() - 1;
+    forged[last] ^= 0xFF;
+    let forged = Pkcs7::from_der(&forged).expect("still a PKCS#7");
+    verify_signature(&forged, &signer, &digest).expect_err("a changed signature does not verify");
 }
 
 /// Sign a file of your own with the software key:
