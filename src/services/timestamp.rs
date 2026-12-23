@@ -12,6 +12,7 @@
 use crate::domain::constants;
 use crate::domain::types::TimestampUrl;
 use crate::infra::error::{SigningError, SigningResult};
+use der::{asn1::AnyRef, Decode, Reader, SliceReader, Tag, Tagged};
 use std::time::{Duration, SystemTime};
 
 /// Timestamp configuration with multiple servers and fallback options
@@ -372,218 +373,71 @@ impl TimestampClient {
         })
     }
 
-    /// Extract `TimeStampToken` from `TSResponse` according to RFC 3161
-    /// `TSResponse` ::= SEQUENCE {
-    ///      status                  `PKIStatus`,
-    ///      statusString            `PKIFreeText`     OPTIONAL,
-    ///      failInfo                `PKIFailureInfo`  OPTIONAL,
-    ///      timeStampToken          `TimeStampToken`  OPTIONAL  }
+    /// Extract the `TimeStampToken` from a `TimeStampResp` (RFC 3161, 2.4.2).
+    ///
+    /// ```text
+    /// TimeStampResp  ::= SEQUENCE { status PKIStatusInfo,
+    ///                               timeStampToken TimeStampToken OPTIONAL }
+    /// PKIStatusInfo  ::= SEQUENCE { status PKIStatus,
+    ///                               statusString PKIFreeText OPTIONAL,
+    ///                               failInfo PKIFailureInfo OPTIONAL }
+    /// ```
+    ///
+    /// Servers differ in which optional fields they send, so the token's offset
+    /// varies from one to the next.
     fn extract_timestamp_token_from_response(
         &self,
         response_data: &[u8],
     ) -> SigningResult<Vec<u8>> {
-        log::debug!("Extracting TimeStampToken from TSResponse");
+        let invalid =
+            |e: der::Error| SigningError::TimestampError(format!("Invalid TSResponse: {e}"));
 
-        if response_data.len() < 10 {
+        let response = AnyRef::from_der(response_data).map_err(invalid)?;
+        response.tag().assert_eq(Tag::Sequence).map_err(invalid)?;
+        let mut fields = SliceReader::new(response.value()).map_err(invalid)?;
+
+        let status_info = AnyRef::decode(&mut fields).map_err(invalid)?;
+        status_info
+            .tag()
+            .assert_eq(Tag::Sequence)
+            .map_err(invalid)?;
+        let mut status_fields = SliceReader::new(status_info.value()).map_err(invalid)?;
+        // 0 is granted and 1 is granted with modifications.
+        let status = u8::decode(&mut status_fields).map_err(invalid)?;
+        if status > 1 {
+            return Err(SigningError::TimestampError(format!(
+                "Timestamp request rejected with PKIStatus {status}"
+            )));
+        }
+
+        if fields.is_finished() {
             return Err(SigningError::TimestampError(
-                "TSResponse too short".to_string(),
+                "TimeStampToken not found in TSResponse".to_string(),
+            ));
+        }
+        let token = fields.tlv_bytes().map_err(invalid)?;
+        if !fields.is_finished() {
+            return Err(SigningError::TimestampError(
+                "Invalid TSResponse: data after the TimeStampToken".to_string(),
             ));
         }
 
-        // Parse the TSResponse SEQUENCE
-        if response_data[0] != 0x30 {
+        // pkcs7-signedData, 1.2.840.113549.1.7.2
+        let signed_data_oid = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+        ];
+        if token.first() != Some(&0x30)
+            || !token
+                .windows(signed_data_oid.len())
+                .any(|window| window == signed_data_oid)
+        {
             return Err(SigningError::TimestampError(
-                "Invalid TSResponse format".to_string(),
+                "TimeStampToken is not a PKCS#7 SignedData".to_string(),
             ));
         }
 
-        let mut pos = 1;
-
-        // Parse length
-        let (_, _total_len) = self.parse_asn1_length(&response_data[pos..])?;
-        pos += self.length_bytes_count(&response_data[pos..]);
-
-        // Parse TSResponse components
-        // SSL.com returns TSResponse with nested status structure
-        log::debug!(
-            "TSResponse parsing: pos={}, remaining_len={}",
-            pos,
-            response_data.len() - pos
-        );
-        if pos < response_data.len() {
-            log::debug!("Byte at pos {}: 0x{:02x}", pos, response_data[pos]);
-        }
-
-        // Check if we have a nested SEQUENCE for status (non-standard but used by some servers)
-        if pos < response_data.len() && response_data[pos] == 0x30 {
-            // Skip the status SEQUENCE
-            pos += 1; // Skip SEQUENCE tag
-            let (status_len, _) = self.parse_asn1_length(&response_data[pos..])?;
-            let header_len = self.length_bytes_count(&response_data[pos..]);
-            pos += header_len + status_len;
-            log::debug!("Skipped nested status SEQUENCE, now at pos: {pos}");
-        } else if pos < response_data.len() && response_data[pos] == 0x02 {
-            // Standard RFC 3161 format with direct INTEGER PKIStatus
-            pos += 1; // Skip INTEGER tag
-            let (status_len, _) = self.parse_asn1_length(&response_data[pos..])?;
-            pos += self.length_bytes_count(&response_data[pos..]) + status_len;
-            log::debug!("Skipped direct PKIStatus INTEGER, now at pos: {pos}");
-        } else {
-            log::debug!(
-                "Expected SEQUENCE (0x30) or INTEGER (0x02) at position {}, found: {:02x?}",
-                pos,
-                if pos < response_data.len() {
-                    Some(response_data[pos])
-                } else {
-                    None
-                }
-            );
-            log::debug!(
-                "First 20 bytes of response: {:02x?}",
-                &response_data[..std::cmp::min(20, response_data.len())]
-            );
-            return Err(SigningError::TimestampError(
-                "Invalid PKIStatus format in TSResponse".to_string(),
-            ));
-        }
-
-        // 2. Parse the specific SSL.com TSResponse format
-        // Based on OpenSSL analysis: TimeStampToken starts at offset 27
-
-        // TSResponse SEQUENCE { PKIStatus, statusString?, TimeStampToken? }
-        // For SSL.com: status is wrapped in a SEQUENCE, then TimeStampToken follows
-
-        // Skip to position 27 where the TimeStampToken SEQUENCE should start
-        if response_data.len() > 27 && response_data[27] == 0x30 {
-            let token_start = 27;
-
-            // Parse the TimeStampToken length
-            let (_, token_len) = self.parse_asn1_length(&response_data[token_start + 1..])?;
-            let header_len = 1 + self.length_bytes_count(&response_data[token_start + 1..]);
-            let total_token_len = header_len + token_len;
-
-            if token_start + total_token_len <= response_data.len() {
-                let token = response_data[token_start..token_start + total_token_len].to_vec();
-
-                // Verify this is a ContentInfo with pkcs7-signedData OID
-                if token.len() >= 15 && token[0] == 0x30 {
-                    // Check if the next few bytes contain the pkcs7-signedData OID (1.2.840.113549.1.7.2)
-                    let oid_pattern = [
-                        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
-                    ];
-                    if token
-                        .windows(oid_pattern.len())
-                        .any(|window| window == oid_pattern)
-                    {
-                        log::debug!("[+] Extracted TimeStampToken: {} bytes", token.len());
-                        log::debug!(
-                            "[+] Verified TimeStampToken is PKCS7 ContentInfo with signedData"
-                        );
-                        return Ok(token);
-                    }
-                }
-            }
-        }
-
-        // Fallback: try to find the TimeStampToken by scanning for the pattern
-        let mut pos = 7; // Start after skipping status SEQUENCE
-        while pos < response_data.len() {
-            let tag = response_data[pos];
-
-            // Look for TimeStampToken (should be a SEQUENCE containing ContentInfo)
-            if tag == 0x30 {
-                // Check if this looks like the TimeStampToken ContentInfo
-                let token_start = pos;
-
-                // Parse the token length
-                if pos + 1 >= response_data.len() {
-                    break;
-                }
-                let (_, token_len) = self.parse_asn1_length(&response_data[pos + 1..])?;
-                let header_len = 1 + self.length_bytes_count(&response_data[pos + 1..]);
-                let total_token_len = header_len + token_len;
-
-                if token_start + total_token_len <= response_data.len() {
-                    let token = response_data[token_start..token_start + total_token_len].to_vec();
-
-                    // Verify this is a ContentInfo with pkcs7-signedData OID
-                    if token.len() >= 15 && token[0] == 0x30 {
-                        // Check if the next few bytes contain the pkcs7-signedData OID (1.2.840.113549.1.7.2)
-                        let oid_pattern = [
-                            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
-                        ];
-                        if token
-                            .windows(oid_pattern.len())
-                            .any(|window| window == oid_pattern)
-                        {
-                            log::debug!("[+] Extracted TimeStampToken: {} bytes", token.len());
-                            log::debug!(
-                                "[+] Verified TimeStampToken is PKCS7 ContentInfo with signedData"
-                            );
-                            return Ok(token);
-                        }
-                    }
-                }
-            }
-
-            // Skip this field and move to the next
-            pos += 1; // Skip tag
-            if pos >= response_data.len() {
-                break;
-            }
-            let (field_len, _) = self.parse_asn1_length(&response_data[pos..])?;
-            let field_header_len = self.length_bytes_count(&response_data[pos..]);
-            pos += field_header_len + field_len;
-        }
-
-        Err(SigningError::TimestampError(
-            "TimeStampToken not found in TSResponse".to_string(),
-        ))
-    }
-
-    /// Parse ASN.1 length encoding
-    fn parse_asn1_length(&self, data: &[u8]) -> SigningResult<(usize, usize)> {
-        if data.is_empty() {
-            return Err(SigningError::TimestampError(
-                "Empty ASN.1 length data".to_string(),
-            ));
-        }
-
-        let first_byte = data[0];
-
-        if first_byte & 0x80 == 0 {
-            // Short form
-            Ok((1, first_byte as usize))
-        } else {
-            // Long form
-            let len_bytes = (first_byte & 0x7F) as usize;
-            if len_bytes == 0 || len_bytes > 4 || data.len() < 1 + len_bytes {
-                return Err(SigningError::TimestampError(
-                    "Invalid ASN.1 length encoding".to_string(),
-                ));
-            }
-
-            let mut length = 0;
-            for i in 1..=len_bytes {
-                length = (length << 8) | (data[i] as usize);
-            }
-
-            Ok((1 + len_bytes, length))
-        }
-    }
-
-    /// Calculate how many bytes are used for length encoding
-    fn length_bytes_count(&self, data: &[u8]) -> usize {
-        if data.is_empty() {
-            0
-        } else {
-            let first_byte = data[0];
-            if first_byte & 0x80 == 0 {
-                1
-            } else {
-                1 + (first_byte & 0x7F) as usize
-            }
-        }
+        log::debug!("Extracted TimeStampToken: {} bytes", token.len());
+        Ok(token.to_vec())
     }
 
     /// Extract timestamp from DER-encoded response (simplified implementation)
@@ -826,5 +680,59 @@ mod tests {
                 error
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod response_parsing_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// Replies recorded from each server for a request over `b"yubikey-signer"`.
+    const RESPONSES: [(&str, &[u8]); 3] = [
+        (
+            "ssl.com",
+            include_bytes!("../../test-data/timestamp/sslcom.tsr"),
+        ),
+        (
+            "sectigo",
+            include_bytes!("../../test-data/timestamp/sectigo.tsr"),
+        ),
+        (
+            "digicert",
+            include_bytes!("../../test-data/timestamp/digicert.tsr"),
+        ),
+    ];
+
+    #[test]
+    fn extracts_the_token_from_each_server_reply() {
+        let client = TimestampClient::new_with_defaults();
+        let imprint = Sha256::digest(b"yubikey-signer");
+
+        for (server, response) in RESPONSES {
+            let parsed = client
+                .parse_timestamp_response(response, server, &imprint)
+                .unwrap_or_else(|e| panic!("{server}: {e}"));
+
+            // The token is the last field of the response and runs to its end.
+            assert!(response.ends_with(&parsed.token), "{server}");
+            assert!(parsed.token.len() + 40 > response.len() - 40, "{server}");
+        }
+    }
+
+    #[test]
+    fn reports_a_rejected_request() {
+        let client = TimestampClient::new_with_defaults();
+        // TimeStampResp { PKIStatusInfo { status: rejection (2) } }
+        let rejected = [
+            0x30, 0x0a, 0x30, 0x08, 0x02, 0x01, 0x02, 0x30, 0x03, 0x0c, 0x01, 0x78,
+        ];
+
+        let error = client
+            .extract_timestamp_token_from_response(&rejected)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("PKIStatus 2"), "{error}");
     }
 }

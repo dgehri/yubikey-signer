@@ -107,16 +107,6 @@ jobs:
             proxy-asset-name: yubikey-proxy-x86_64-pc-windows-msvc.exe
           # Note: Linux x86_64-musl is built via Docker (build-x86_64-musl job)
           # for portability across Linux distros (no glibc version issues)
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            binary-suffix: ""
-            asset-name: yubikey-signer-x86_64-apple-darwin
-            proxy-asset-name: yubikey-proxy-x86_64-apple-darwin
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            binary-suffix: ""
-            asset-name: yubikey-signer-aarch64-apple-darwin
-            proxy-asset-name: yubikey-proxy-aarch64-apple-darwin
 
     steps:
       - name: Checkout code
@@ -140,12 +130,6 @@ jobs:
       - name: Run security checks
         run: cargo deny check
 
-      - name: Install system dependencies (macOS)
-        if: matrix.os == 'macos-latest'
-        run: |
-          brew install pkg-config pcsc-lite
-          # Note: Not installing openssl - we use vendored OpenSSL
-
       - name: Setup vcpkg (Windows)
         if: matrix.os == 'windows-latest'
         uses: lukka/run-vcpkg@v11
@@ -157,22 +141,11 @@ jobs:
         run: |
           vcpkg install openssl:x64-windows-static-md
 
-      - name: Set OpenSSL vendored feature (macOS)
-        if: matrix.os == 'macos-latest'
-        run: |
-          echo "OPENSSL_STATIC=1" >> $GITHUB_ENV
-
       - name: Build release binary
         run: |
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            # Windows: Use static vcpkg OpenSSL to avoid DLL dependencies
-            cargo build --release --target ${{ matrix.target }} --features static-openssl
-            cargo build --release --target ${{ matrix.target }} --features "static-openssl,proxy-server"
-          else
-            # macOS: Use vendored OpenSSL
-            cargo build --release --target ${{ matrix.target }} --features vendored-openssl
-            cargo build --release --target ${{ matrix.target }} --features "vendored-openssl,proxy-server"
-          fi
+          # Use static vcpkg OpenSSL to avoid DLL dependencies
+          cargo build --release --target ${{ matrix.target }} --features static-openssl
+          cargo build --release --target ${{ matrix.target }} --features "static-openssl,proxy-server"
         shell: bash
 
       - name: Prepare release asset
@@ -331,7 +304,7 @@ jobs:
             ## Release ${{ github.ref_name }}
             
             ### Binaries
-            Binaries for Windows, Linux, and macOS (Intel & Apple Silicon).
+            Binaries for Windows and Linux.
             
             **Windows binaries are code-signed** using an EV certificate.
             
