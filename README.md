@@ -171,8 +171,6 @@ Download from [GitHub Releases](https://github.com/dgehri/yubikey-signer/release
 
 - **Windows**: `yubikey-signer-x86_64-pc-windows-msvc.exe`
 - **Linux**: `yubikey-signer-x86_64-unknown-linux-gnu`
-- **macOS (Intel)**: `yubikey-signer-x86_64-apple-darwin`
-- **macOS (Apple Silicon)**: `yubikey-signer-aarch64-apple-darwin`
 
 ### Build from Source
 
@@ -348,8 +346,6 @@ CI builds and releases are tested for:
 
 - `x86_64-pc-windows-msvc`
 - `x86_64-unknown-linux-gnu`
-- `x86_64-apple-darwin`
-- `aarch64-apple-darwin`
 - `aarch64-unknown-linux-musl` (proxy binary with direct USB support for embedded Linux)
 
 ## Security & License Compliance
